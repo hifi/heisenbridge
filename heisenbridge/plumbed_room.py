@@ -6,9 +6,7 @@ from typing import Optional
 from irc.modes import parse_channel_modes
 from mautrix.errors import MatrixRequestError
 from mautrix.types import Membership
-from mautrix.types import MessageEvent
 from mautrix.types import MessageType
-from mautrix.types import TextMessageEventContent
 
 from heisenbridge.channel_room import ChannelRoom
 from heisenbridge.command_parse import CommandParser
@@ -235,26 +233,16 @@ class PlumbedRoom(ChannelRoom):
         # limit plumbed sender max length to 100 characters
         sender = sender[:100]
 
-        if event.content.msgtype.is_media:
-            # process media event like it was a text message
-            if event.content.filename and event.content.filename != event.content.body:
-                new_body = self.serv.mxc_to_url(event.content.url, event.content.filename) + "\n" + event.content.body
-            else:
-                new_body = self.serv.mxc_to_url(event.content.url, event.content.body)
-            media_event = MessageEvent(
-                sender=event.sender,
-                type=None,
-                room_id=None,
-                event_id=None,
-                timestamp=None,
-                content=TextMessageEventContent(body=new_body),
-            )
-            await self.relay_message(media_event, self.network.conn.privmsg, sender)
+        link = self._link_and_caption(event)
+        if link:
+            # process media, stickers and locations like a text message carrying the link
+            await self.relay_message(self._link_event(event, link), self.network.conn.privmsg, sender)
 
             if self.use_reacts:
                 self.react(event.event_id, "\U0001F517")  # link
-            self.media.append([event.event_id, event.content.url])
-            await self.save()
+            if getattr(event.content, "url", None):
+                self.media.append([event.event_id, event.content.url])
+                await self.save()
         elif event.content.msgtype == MessageType.EMOTE:
             await self.relay_message(event, self.network.conn.action, sender)
         elif event.content.msgtype == MessageType.TEXT:

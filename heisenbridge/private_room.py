@@ -2,6 +2,7 @@ import asyncio
 import collections
 import html
 import logging
+import mimetypes
 import re
 import unicodedata
 from datetime import datetime
@@ -26,6 +27,11 @@ from mautrix.types.event.type import EventType
 from heisenbridge.command_parse import CommandManager
 from heisenbridge.command_parse import CommandParser
 from heisenbridge.command_parse import CommandParserError
+from heisenbridge.reply_quote import DEFAULT_QUOTE_LENGTH
+from heisenbridge.reply_quote import format_reply_quote
+from heisenbridge.reply_quote import location_link
+from heisenbridge.reply_quote import MEDIA_TYPES
+from heisenbridge.reply_quote import strip_reply_fallback
 from heisenbridge.room import Room
 
 
@@ -375,6 +381,8 @@ class PrivateRoom(Room):
     use_reacts = False
     force_forward = False
     prefix_all = False
+    quote_replies = True
+    quote_length = DEFAULT_QUOTE_LENGTH
 
     commands: CommandManager
 
@@ -420,7 +428,18 @@ class PrivateRoom(Room):
         cmd.set_defaults(enabled=None)
         self.commands.register(cmd, self.cmd_prefix_all)
 
+        cmd = CommandParser(
+            prog="QUOTEREPLIES",
+            description='send the original message as a "> [HH:MM:SS] <nick> text" line before a bridged Matrix reply',
+        )
+        cmd.add_argument("--enable", dest="enabled", action="store_true", help="Quote replies (default)")
+        cmd.add_argument("--disable", dest="enabled", action="store_false", help="Only prefix the nick, as before")
+        cmd.add_argument("--length", type=int, help="Maximum characters of quoted text, 0 for no limit")
+        cmd.set_defaults(enabled=None)
+        self.commands.register(cmd, self.cmd_quote_replies)
+
         self.mx_register("m.room.message", self.on_mx_message)
+        self.mx_register("m.sticker", self.on_mx_message)
         self.mx_register("m.room.redaction", self.on_mx_redaction)
 
     def from_config(self, config: dict) -> None:
@@ -435,6 +454,12 @@ class PrivateRoom(Room):
 
         if "prefix_all" in config:
             self.prefix_all = config["prefix_all"]
+
+        if "quote_replies" in config:
+            self.quote_replies = config["quote_replies"]
+
+        if "quote_length" in config:
+            self.quote_length = config["quote_length"]
 
         if "name" not in config:
             raise Exception("No name key in config for ChatRoom")
@@ -463,6 +488,8 @@ class PrivateRoom(Room):
             "use_pastebin": self.use_pastebin,
             "use_reacts": self.use_reacts,
             "prefix_all": self.prefix_all,
+            "quote_replies": self.quote_replies,
+            "quote_length": self.quote_length,
         }
 
     @staticmethod
@@ -704,71 +731,140 @@ class PrivateRoom(Room):
         (plain, formatted) = parse_irc_formatting(" ".join(event.arguments))
         self.send_notice_html(f"<b>{str(event.source)}</b> sent <b>CTCP REPLY {html.escape(plain)}</b> (ignored)")
 
-    async def _process_event_content(self, event, prefix, reply_to=None):
+    def _reply_nick(self, sender) -> str:
+        if sender == self.user_id and self.network and self.network.conn:
+            return self.network.conn.real_nickname
+        if sender in self.displaynames:
+            return self.displaynames[sender]
+        return str(sender).split(":")[0].lstrip("@")
+
+    def _link_and_caption(self, event) -> Optional[Tuple[str, Optional[str]]]:
+        """(link, caption) that IRC is sent for media, stickers and locations, or None for other events."""
+        content = event.content
+        msgtype = str(getattr(content, "msgtype", None) or "")
+        body = getattr(content, "body", None)
+
+        if str(event.type) == "m.sticker" or msgtype == "m.sticker":
+            # a sticker body is a description, not a filename: name the link after its type so IRC clients preview it
+            url = getattr(content, "url", None)
+            if not url:
+                return None
+            mimetype = getattr(getattr(content, "info", None), "mimetype", None)
+            extension = mimetypes.guess_extension(mimetype or "") or ""
+            return self.serv.mxc_to_url(url, "sticker" + extension), body
+
+        if msgtype in MEDIA_TYPES:
+            url = getattr(content, "url", None)
+            if not url:
+                return None
+            filename = getattr(content, "filename", None)
+            if filename and filename != body:
+                return self.serv.mxc_to_url(url, filename), body
+            return self.serv.mxc_to_url(url, body), None
+
+        if msgtype == "m.location":
+            link = location_link(getattr(content, "geo_uri", None))
+            return (link, body) if link else None
+
+        return None
+
+    def _link_event(self, event, link: Tuple[str, Optional[str]]) -> MessageEvent:
+        # turn a media/sticker/location event into a text event IRC can take, keeping the reply relation
+        url, caption = link
+        content = TextMessageEventContent(body=url + (" " + caption if caption else ""))
+        if event.content.get_reply_to():
+            content.set_reply(event.content.get_reply_to())
+        return MessageEvent(
+            sender=event.sender, type=None, room_id=None, event_id=None, timestamp=None, content=content
+        )
+
+    def _reply_quote(self, reply_to) -> Optional[str]:
+        if not reply_to or not self.quote_replies:
+            return None
+        return format_reply_quote(
+            self._reply_nick(reply_to.sender),
+            getattr(reply_to.content, "msgtype", None),
+            getattr(reply_to.content, "body", None),
+            self.quote_length,
+            self._link_and_caption(reply_to),
+            getattr(reply_to, "timestamp", None),
+        )
+
+    def _irc_lines(self, line: str, prefix: str = "", first: bool = True) -> List[str]:
+        # prefix line if needed
+        if (first or self.prefix_all) and prefix and len(prefix) > 0:
+            line = prefix + line
+
+            # filter control characters except ZWSP
+            line = "".join(c for c in line if unicodedata.category(c)[0] != "C" or c == "\u200B")
+
+        return split_long(
+            self.network.conn.real_nickname,
+            self.network.real_user,
+            self.network.real_host,
+            self.name,
+            line,
+        )
+
+    async def _process_event_content(self, event, prefix, reply_to=None, quoted=False):
         content = event.content
 
         if content.formatted_body:
             lines = str(await self.parser.parse(content.formatted_body)).replace("\r", "").split("\n")
         elif content.body:
-            lines = content.body.replace("\r", "").split("\n")
+            body = strip_reply_fallback(content.body) if content.get_reply_to() else content.body
+            lines = body.replace("\r", "").split("\n")
         else:
             logging.warning("_process_event_content called with no usable body")
-            return
+            return []
 
         # drop all whitespace-only lines
         lines = [x for x in lines if not re.match(r"^\s*$", x)]
 
-        # handle replies
-        if reply_to and reply_to.sender != event.sender:
-            # resolve displayname
-            sender = reply_to.sender
-            if sender in self.displaynames:
-                sender = self.displaynames[sender]
+        if not lines:
+            return []
 
-            # prefix first line with nickname of the reply_to source
-            first_line = sender + ": " + lines.pop(0)
-            lines.insert(0, first_line)
+        # replies that are not quoted (disabled or nothing quotable) get the nickname of the reply_to source
+        if not quoted and reply_to and reply_to.sender != event.sender:
+            lines[0] = self._reply_nick(reply_to.sender) + ": " + lines[0]
 
         messages = []
 
         for i, line in enumerate(lines):
-            # prefix line if needed
-            if (i == 0 or self.prefix_all) and prefix and len(prefix) > 0:
-                line = prefix + line
-
-                # filter control characters except ZWSP
-                line = "".join(c for c in line if unicodedata.category(c)[0] != "C" or c == "\u200B")
-
-            messages += split_long(
-                self.network.conn.real_nickname,
-                self.network.real_user,
-                self.network.real_host,
-                self.name,
-                line,
-            )
+            messages += self._irc_lines(line, prefix, i == 0)
 
         return messages
 
     async def _send_message(self, event, func, prefix=""):
         # try to find out if this was a reply
         reply_to = None
-        if event.content.get_reply_to():
-            rel_event = event
+        # edits carry m.replace instead of m.in_reply_to, so follow them back to the original too
+        if event.content.get_reply_to() or event.content.get_edit():
+            try:
+                rel_event = event
 
-            # traverse back all edits
-            while rel_event.content.get_edit():
-                rel_event = await self.az.intent.get_event(self.id, rel_event.content.get_edit())
+                # traverse back all edits
+                while rel_event.content.get_edit():
+                    rel_event = await self.az.intent.get_event(self.id, rel_event.content.get_edit())
 
-            # see if the original is a reply
-            if rel_event.content.get_reply_to():
-                reply_to = await self.az.intent.get_event(self.id, rel_event.content.get_reply_to())
+                # see if the original is a reply
+                if rel_event.content.get_reply_to():
+                    reply_to = await self.az.intent.get_event(self.id, rel_event.content.get_reply_to())
+            except Exception:
+                # an unfetchable original should not stop the message itself from reaching IRC
+                logging.exception("Failed to resolve reply target, sending without quote")
+
+        # IRC convention: the quoted line goes on its own before the reply. It is kept apart from the
+        # reply lines so line limits and truncation only count what was written.
+        quote = self._reply_quote(reply_to)
+        quote_messages = self._irc_lines(quote, prefix) if quote else []
 
         if event.content.get_edit():
-            messages = await self._process_event_content(event, prefix, reply_to)
+            messages = await self._process_event_content(event, prefix, reply_to, bool(quote))
             event_id = event.content.relates_to.event_id
             prev_event = self.last_messages[event.sender]
             if prev_event and prev_event.event_id == event_id:
-                old_messages = await self._process_event_content(prev_event, prefix, reply_to)
+                old_messages = await self._process_event_content(prev_event, prefix, reply_to, bool(quote))
 
                 mlen = max(len(messages), len(old_messages))
                 edits = []
@@ -786,9 +882,10 @@ class PrivateRoom(Room):
                     if edit:
                         edits.append(prefix + edit)
 
-                # use edits only if one line was edited
+                # use edits only if one line was edited, the quote was already sent with the original
                 if len(edits) == 1:
                     messages = edits
+                    quote_messages = []
 
                 # update last message _content_ to current so re-edits work
                 self.last_messages[event.sender].content = event.content
@@ -798,7 +895,13 @@ class PrivateRoom(Room):
         else:
             # keep track of the last message
             self.last_messages[event.sender] = event
-            messages = await self._process_event_content(event, prefix, reply_to)
+            messages = await self._process_event_content(event, prefix, reply_to, bool(quote))
+
+        if not messages:
+            return
+
+        for message in quote_messages:
+            func(self.name, message)
 
         for i, message in enumerate(messages):
             if self.max_lines > 0 and i == self.max_lines - 1 and len(messages) > self.max_lines:
@@ -837,8 +940,10 @@ class PrivateRoom(Room):
             func(self.name, message)
 
         # show number of lines sent to IRC
-        if self.use_reacts and self.max_lines == 0 and len(messages) > 1:
-            self.react(event.event_id, f"\u2702 {len(messages)} lines")
+        # the quote counts here: IRC really does get it as a separate line
+        lines_sent = len(quote_messages) + len(messages)
+        if self.use_reacts and self.max_lines == 0 and lines_sent > 1:
+            self.react(event.event_id, f"\u2702 {lines_sent} lines")
 
     async def on_mx_message(self, event) -> None:
         if event.sender != self.user_id:
@@ -850,24 +955,14 @@ class PrivateRoom(Room):
 
         if str(event.content.msgtype) == "m.emote":
             await self._send_message(event, self.network.conn.action)
-        elif str(event.content.msgtype) in ["m.image", "m.file", "m.audio", "m.video"]:
-            if event.content.filename and event.content.filename != event.content.body:
-                new_body = self.serv.mxc_to_url(event.content.url, event.content.filename) + "\n" + event.content.body
-            else:
-                new_body = self.serv.mxc_to_url(event.content.url, event.content.body)
-            media_event = MessageEvent(
-                sender=event.sender,
-                type=None,
-                room_id=None,
-                event_id=None,
-                timestamp=None,
-                content=TextMessageEventContent(body=new_body),
-            )
-            await self._send_message(media_event, self.network.conn.privmsg)
+        elif self._link_and_caption(event):
+            # media, stickers and locations go to IRC as a link, with any caption on the same line
+            await self._send_message(self._link_event(event, self._link_and_caption(event)), self.network.conn.privmsg)
             if self.use_reacts:
                 self.react(event.event_id, "\U0001F517")  # link
-            self.media.append([event.event_id, event.content.url])
-            await self.save()
+            if getattr(event.content, "url", None):
+                self.media.append([event.event_id, event.content.url])
+                await self.save()
         elif str(event.content.msgtype) == "m.text":
             # allow commanding the appservice in rooms
             match = re.match(r"^\s*@?([^:,\s]+)[\s:,]*(.+)$", event.content.body)
@@ -940,6 +1035,19 @@ class PrivateRoom(Room):
             await self.save()
 
         self.send_notice(f"Prefix all is {'enabled' if self.prefix_all else 'disabled'}")
+
+    async def cmd_quote_replies(self, args) -> None:
+        if args.enabled is not None:
+            self.quote_replies = args.enabled
+        if args.length is not None:
+            self.quote_length = max(0, args.length)
+        if args.enabled is not None or args.length is not None:
+            await self.save()
+
+        self.send_notice(
+            f"Reply quoting is {'enabled' if self.quote_replies else 'disabled'}"
+            + f", quote length {self.quote_length or 'unlimited'}"
+        )
 
     async def _attach_hidden_room_internal(self) -> None:
         await self.az.intent.send_state_event(

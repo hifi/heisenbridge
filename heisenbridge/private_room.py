@@ -778,7 +778,35 @@ class PrivateRoom(Room):
             sender=event.sender, type=None, room_id=None, event_id=None, timestamp=None, content=content
         )
 
-    async def _process_event_content(self, event, prefix, reply_to=None):
+    def _reply_quote(self, reply_to) -> Optional[str]:
+        if not reply_to or not self.quote_replies:
+            return None
+        return format_reply_quote(
+            self._reply_nick(reply_to.sender),
+            getattr(reply_to.content, "msgtype", None),
+            getattr(reply_to.content, "body", None),
+            self.quote_length,
+            self._link_and_caption(reply_to),
+            getattr(reply_to, "timestamp", None),
+        )
+
+    def _irc_lines(self, line: str, prefix: str = "", first: bool = True) -> List[str]:
+        # prefix line if needed
+        if (first or self.prefix_all) and prefix and len(prefix) > 0:
+            line = prefix + line
+
+            # filter control characters except ZWSP
+            line = "".join(c for c in line if unicodedata.category(c)[0] != "C" or c == "\u200B")
+
+        return split_long(
+            self.network.conn.real_nickname,
+            self.network.real_user,
+            self.network.real_host,
+            self.name,
+            line,
+        )
+
+    async def _process_event_content(self, event, prefix, reply_to=None, quoted=False):
         content = event.content
 
         if content.formatted_body:
@@ -788,49 +816,22 @@ class PrivateRoom(Room):
             lines = body.replace("\r", "").split("\n")
         else:
             logging.warning("_process_event_content called with no usable body")
-            return
+            return []
 
         # drop all whitespace-only lines
         lines = [x for x in lines if not re.match(r"^\s*$", x)]
 
-        quote = None
-        if reply_to and self.quote_replies:
-            quote = format_reply_quote(
-                self._reply_nick(reply_to.sender),
-                getattr(reply_to.content, "msgtype", None),
-                getattr(reply_to.content, "body", None),
-                self.quote_length,
-                self._link_and_caption(reply_to),
-                getattr(reply_to, "timestamp", None),
-            )
-
         if not lines:
             return []
 
-        if quote:
-            # IRC convention: the quoted line on its own, then the reply
-            lines.insert(0, quote)
-        elif reply_to and reply_to.sender != event.sender:
-            # prefix first line with nickname of the reply_to source
+        # replies that are not quoted (disabled or nothing quotable) get the nickname of the reply_to source
+        if not quoted and reply_to and reply_to.sender != event.sender:
             lines[0] = self._reply_nick(reply_to.sender) + ": " + lines[0]
 
         messages = []
 
         for i, line in enumerate(lines):
-            # prefix line if needed, the quote and the first reply line both count as first
-            if (i == 0 or (quote and i == 1) or self.prefix_all) and prefix and len(prefix) > 0:
-                line = prefix + line
-
-                # filter control characters except ZWSP
-                line = "".join(c for c in line if unicodedata.category(c)[0] != "C" or c == "\u200B")
-
-            messages += split_long(
-                self.network.conn.real_nickname,
-                self.network.real_user,
-                self.network.real_host,
-                self.name,
-                line,
-            )
+            messages += self._irc_lines(line, prefix, i == 0)
 
         return messages
 
@@ -853,12 +854,17 @@ class PrivateRoom(Room):
                 # an unfetchable original should not stop the message itself from reaching IRC
                 logging.exception("Failed to resolve reply target, sending without quote")
 
+        # IRC convention: the quoted line goes on its own before the reply. It is kept apart from the
+        # reply lines so line limits and truncation only count what was written.
+        quote = self._reply_quote(reply_to)
+        quote_messages = self._irc_lines(quote, prefix) if quote else []
+
         if event.content.get_edit():
-            messages = await self._process_event_content(event, prefix, reply_to)
+            messages = await self._process_event_content(event, prefix, reply_to, bool(quote))
             event_id = event.content.relates_to.event_id
             prev_event = self.last_messages[event.sender]
             if prev_event and prev_event.event_id == event_id:
-                old_messages = await self._process_event_content(prev_event, prefix, reply_to)
+                old_messages = await self._process_event_content(prev_event, prefix, reply_to, bool(quote))
 
                 mlen = max(len(messages), len(old_messages))
                 edits = []
@@ -876,9 +882,10 @@ class PrivateRoom(Room):
                     if edit:
                         edits.append(prefix + edit)
 
-                # use edits only if one line was edited
+                # use edits only if one line was edited, the quote was already sent with the original
                 if len(edits) == 1:
                     messages = edits
+                    quote_messages = []
 
                 # update last message _content_ to current so re-edits work
                 self.last_messages[event.sender].content = event.content
@@ -888,7 +895,13 @@ class PrivateRoom(Room):
         else:
             # keep track of the last message
             self.last_messages[event.sender] = event
-            messages = await self._process_event_content(event, prefix, reply_to)
+            messages = await self._process_event_content(event, prefix, reply_to, bool(quote))
+
+        if not messages:
+            return
+
+        for message in quote_messages:
+            func(self.name, message)
 
         for i, message in enumerate(messages):
             if self.max_lines > 0 and i == self.max_lines - 1 and len(messages) > self.max_lines:
@@ -927,8 +940,10 @@ class PrivateRoom(Room):
             func(self.name, message)
 
         # show number of lines sent to IRC
-        if self.use_reacts and self.max_lines == 0 and len(messages) > 1:
-            self.react(event.event_id, f"\u2702 {len(messages)} lines")
+        # the quote counts here: IRC really does get it as a separate line
+        lines_sent = len(quote_messages) + len(messages)
+        if self.use_reacts and self.max_lines == 0 and lines_sent > 1:
+            self.react(event.event_id, f"\u2702 {lines_sent} lines")
 
     async def on_mx_message(self, event) -> None:
         if event.sender != self.user_id:

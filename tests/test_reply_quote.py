@@ -1,4 +1,5 @@
 import asyncio
+import collections
 from types import SimpleNamespace
 
 from mautrix.types import MediaMessageEventContent
@@ -58,24 +59,45 @@ def test_quote_unknown_type():
     assert format_reply_quote("eve", None, None, 80) is None
 
 
+class FakeIntent:
+    def __init__(self, events):
+        self.events = events
+
+    async def get_event(self, room_id, event_id):
+        return self.events[event_id]
+
+
 class FakeRoom:
-    """Just enough of PrivateRoom to run _process_event_content without a bridge."""
+    """Just enough of PrivateRoom to run _send_message without a bridge."""
 
     _process_event_content = PrivateRoom._process_event_content
+    _send_message = PrivateRoom._send_message
     _reply_nick = PrivateRoom._reply_nick
+    _reply_quote = PrivateRoom._reply_quote
+    _irc_lines = PrivateRoom._irc_lines
     _link_and_caption = PrivateRoom._link_and_caption
     _link_event = PrivateRoom._link_event
 
-    def __init__(self, quote_replies=True):
+    def __init__(self, quote_replies=True, events=None, max_lines=0):
+        self.id = "!room"
         self.user_id = "@me:example.org"
         self.displaynames = {"@irc_alice:example.org": "alice", self.user_id: "Me Display"}
         self.quote_replies = quote_replies
         self.quote_length = 80
         self.prefix_all = False
         self.name = "#test"
+        self.max_lines = max_lines
+        self.use_reacts = True
+        self.use_pastebin = False
+        self.last_messages = collections.defaultdict(lambda: None)
+        self.reactions = []
         conn = SimpleNamespace(real_nickname="menick")
         self.network = SimpleNamespace(conn=conn, real_user="u", real_host="h")
         self.serv = SimpleNamespace(mxc_to_url=lambda mxc, filename=None: f"https://hs.example/m/{mxc[6:]}/{filename}")
+        self.az = SimpleNamespace(intent=FakeIntent(events or {}))
+
+    def react(self, event_id, text):
+        self.reactions.append(text)
 
 
 def event(sender, body, msgtype="m.text", reply_to=None):
@@ -85,8 +107,13 @@ def event(sender, body, msgtype="m.text", reply_to=None):
     return MessageEvent(sender=sender, type=None, room_id=None, event_id="$x", timestamp=0, content=content)
 
 
-def run(room, ev, reply_to):
-    return asyncio.run(room._process_event_content(ev, "", reply_to))
+def run(room, ev, reply_to, prefix=""):
+    """Send ev through the room and return the IRC lines. reply_to is served for any event id."""
+    if reply_to is not None:
+        room.az.intent.events = collections.defaultdict(lambda: reply_to)
+    sent = []
+    asyncio.run(room._send_message(ev, lambda target, msg: sent.append(msg), prefix))
+    return sent
 
 
 def test_room_reply_quotes_irc_user():
@@ -128,14 +155,6 @@ def test_room_long_reply_is_split_for_irc():
     assert lines[1].startswith("word")
 
 
-class FakeIntent:
-    def __init__(self, events):
-        self.events = events
-
-    async def get_event(self, room_id, event_id):
-        return self.events[event_id]
-
-
 def test_edit_of_reply_keeps_quote():
     original = event("@irc_alice:example.org", "what time is it?")
     reply = event("@me:example.org", "half past six", reply_to="$orig")
@@ -145,29 +164,31 @@ def test_edit_of_reply_keeps_quote():
         sender="@me:example.org", type=None, room_id=None, event_id="$edit", timestamp=0, content=edit_content
     )
 
-    room = FakeRoom()
-    room._send_message = PrivateRoom._send_message.__get__(room)
-    room.id = "!room"
-    room.az = SimpleNamespace(intent=FakeIntent({"$orig": original, "$reply": reply}))
-    room.last_messages = {}
-    room.max_lines = 0
-    room.use_reacts = False
+    room = FakeRoom(events={"$orig": original, "$reply": reply})
     sent = []
-
-    room.last_messages["@me:example.org"] = None
     asyncio.run(room._send_message(edit, lambda target, msg: sent.append(msg)))
     assert sent == ["> <alice> what time is it?", "half past seven"]
+
+
+def test_one_line_edit_of_reply_sends_only_the_diff():
+    original = event("@irc_alice:example.org", "what time is it?")
+    reply = event("@me:example.org", "half past six", reply_to="$orig")
+    reply.event_id = "$reply"
+    edit_content = TextMessageEventContent(msgtype="m.text", body="half past seven")
+    edit_content.set_edit("$reply")
+    edit = MessageEvent(
+        sender="@me:example.org", type=None, room_id=None, event_id="$edit", timestamp=0, content=edit_content
+    )
+    room = FakeRoom(events={"$orig": original, "$reply": reply})
+    sent = []
+    asyncio.run(room._send_message(reply, lambda target, msg: sent.append(msg)))
+    asyncio.run(room._send_message(edit, lambda target, msg: sent.append(msg)))
+    assert sent == ["> <alice> what time is it?", "half past six", "* seven"]
 
 
 def test_unfetchable_reply_target_still_sends():
     reply = event("@me:example.org", "hello anyway", reply_to="$gone")
     room = FakeRoom()
-    room._send_message = PrivateRoom._send_message.__get__(room)
-    room.id = "!room"
-    room.az = SimpleNamespace(intent=FakeIntent({}))
-    room.last_messages = {}
-    room.max_lines = 0
-    room.use_reacts = False
     sent = []
     asyncio.run(room._send_message(reply, lambda target, msg: sent.append(msg)))
     assert sent == ["hello anyway"]
@@ -189,8 +210,24 @@ def test_room_reply_to_media_quotes_the_link():
 def test_room_plumbed_prefix_on_quote_and_first_reply_line():
     original = event("@irc_alice:example.org", "hi")
     reply = event("@me:example.org", "one\ntwo", reply_to="$orig")
-    lines = asyncio.run(FakeRoom()._process_event_content(reply, "<me> ", original))
-    assert lines == ["<me> > <alice> hi", "<me> one", "two"]
+    assert run(FakeRoom(), reply, original, "<me> ") == ["<me> > <alice> hi", "<me> one", "two"]
+
+
+def test_split_reaction_counts_the_quote_line():
+    original = event("@irc_alice:example.org", "hi")
+    room = FakeRoom()
+    assert run(room, event("@me:example.org", "one line", reply_to="$orig"), original) == ["> <alice> hi", "one line"]
+    assert room.reactions == ["\u2702 2 lines"]
+    room = FakeRoom()
+    run(room, event("@me:example.org", "plain message"), None)
+    assert room.reactions == []
+
+
+def test_max_lines_counts_only_the_reply():
+    original = event("@irc_alice:example.org", "hi")
+    room = FakeRoom(max_lines=1)
+    assert run(room, event("@me:example.org", "only line", reply_to="$orig"), original) == ["> <alice> hi", "only line"]
+    assert room.reactions == []
 
 
 def test_timestamp_recent_and_old():

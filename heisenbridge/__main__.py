@@ -605,7 +605,8 @@ class BridgeAppService(AppService):
         self.az.app.router.add_get("/_heisenbridge/media/{server}/{media_id}/{checksum}", self.proxy_media)
 
         try:
-            await self.az.start(host=listen_address, port=listen_port)
+            # asyncio makes :: IPv6 only, but binds both families without a host
+            await self.az.start(host=None if listen_address == "*" else listen_address, port=listen_port)
         except Exception:
             logging.exception("Failed to listen.")
             sys.exit(1)
@@ -885,7 +886,7 @@ async def async_main():
     parser.add_argument(
         "-l",
         "--listen-address",
-        help="bridge listen address (default: as specified in url in config, 127.0.0.1 otherwise)",
+        help="bridge listen address, * for every IPv4 and IPv6 address (default: as specified in url in config, 127.0.0.1 otherwise)",
     )
     parser.add_argument(
         "-p",
